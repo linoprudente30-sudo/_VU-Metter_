@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Solid VU Meter Pro</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+        body { background-color: #000; color: #fff; font-family: sans-serif; overflow: hidden; height: 100vh; width: 100vw; display: flex; flex-direction: column; }
+        header { background: #111; padding: 5px 15px; display: flex; justify-content: space-between; align-items: center; height: 45px; border-bottom: 1px solid #333; }
+        .logo { font-size: 12px; font-weight: bold; letter-spacing: 2px; }
+        .controls { display: flex; gap: 8px; }
+        button { background: #222; border: 1px solid #444; color: white; padding: 5px 10px; border-radius: 4px; font-size: 10px; font-weight: bold; cursor: pointer; }
+        button.active { border-color: #00ffff; color: #00ffff; }
+        canvas { display: block; width: 100%; height: calc(100vh - 45px); background: #000; }
+    </style>
+</head>
+<body>
+
+    <header>
+        <div class="logo">SOLID VU METER</div>
+        <div class="controls">
+            <button id="mBtn" onclick="initMic()">🎙️ MIC SYNC</button>
+            <button onclick="document.getElementById('aud').click()">🎵 UPLOAD</button>
+            <button onclick="location.reload()">🔄 RESET</button>
+        </div>
+    </header>
+
+    <canvas id="canvas"></canvas>
+    <input type="file" id="aud" hidden accept="audio/*" onchange="handleFile(event)">
+
+    <script>
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        let audioCtx, analyser, dataArray, source;
+        
+        // VU Meter peak decay settings
+        let leftPeak = 0;
+        let rightPeak = 0;
+        let leftPeakHold = 0;
+        let rightPeakHold = 0;
+        let peakHoldTimerL = 0;
+        let peakHoldTimerR = 0;
+
+        function setup() {
+            if (!audioCtx) {
+                audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                analyser = audioCtx.createAnalyser();
+                analyser.fftSize = 256; 
+                analyser.smoothingTimeConstant = 0.75; // Increased base audio smoothing
+            }
+        }
+
+        window.onresize = () => { canvas.width = window.innerWidth; canvas.height = window.innerHeight - 45; };
+        window.onresize();
+
+        async function initMic() {
+            setup();
+            try {
+                const constraints = {
+                    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+                };
+                const s = await navigator.mediaDevices.getUserMedia(constraints);
+                if (source) source.disconnect();
+                source = audioCtx.createMediaStreamSource(s);
+                source.connect(analyser);
+                document.getElementById('mBtn').classList.add('active');
+                draw();
+            } catch (err) {
+                console.error("Microphone access denied:", err);
+            }
+        }
+
+        function handleFile(e) {
+            setup();
+            const url = URL.createObjectURL(e.target.files[0]);
+            const a = new Audio(url);
+            if (source) source.disconnect();
+            source = audioCtx.createMediaElementSource(a);
+            source.connect(analyser);
+            analyser.connect(audioCtx.destination);
+            a.play();
+            draw();
+        }
+
+        function amplitudeToY(db, minDb, maxDb, meterTop, meterBottom) {
+            if (db < minDb) db = minDb;
+            if (db > maxDb) db = maxDb;
+            const pct = (db - minDb) / (maxDb - minDb);
+            return meterBottom - (pct * (meterBottom - meterTop));
+        }
+
+        function draw() {
+            requestAnimationFrame(draw);
+            if (!analyser) return;
+
+            dataArray = new Uint8Array(analyser.frequencyBinCount);
+            analyser.getByteTimeDomainData(dataArray);
+
+            let totalL = 0, totalR = 0;
+            const half = Math.floor(dataArray.length / 2);
+
+            for (let i = 0; i < half; i++) {
+                let valL = (dataArray[i] - 128) / 128;
+                totalL += valL * valL;
+            }
+            for (let i = half; i < dataArray.length; i++) {
+                let valR = (dataArray[i] - 128) / 128;
+                totalR += valR * valR;
+            }
+
+            let rmsL = Math.sqrt(totalL / half);
+            let rmsR = Math.sqrt(totalR / (dataArray.length - half));
+
+            let dbL = rmsL > 0 ? 20 * Math.log10(rmsL) * 1.5 + 6 : -40; 
+            let dbR = rmsR > 0 ? 20 * Math.log10(rmsR) * 1.5 + 6 : -40;
+
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            const meterHeight = canvas.height * 0.85;
+            const meterWidth = Math.min(30, canvas.width * 0.07);
+            const meterSpacing = 12;
+            const scaleWidth = 45;
+
+            const totalWidth = (meterWidth * 2) + meterSpacing + scaleWidth;
+            const startX = (canvas.width - totalWidth) / 2;
+            const meterTop = (canvas.height - meterHeight) / 2;
+            const meterBottom = meterTop + meterHeight;
+
+            const leftMeterX = startX + scaleWidth;
+            const rightMeterX = leftMeterX + meterWidth + meterSpacing;
+
+            const minDb = -16;
+            const maxDb = 12;
+            const zeroDbY = amplitudeToY(2, minDb, maxDb, meterTop, meterBottom);
+
+            // TARGET POSITION CALCULATIONS
+            const targetYL = amplitudeToY(dbL, minDb, maxDb, meterTop, meterBottom);
+            const targetYR = amplitudeToY(dbR, minDb, maxDb, meterTop, meterBottom);
+
+            // PHYSICS FIX: Heavy interpolation slows down the speed completely
+            // 0.88 keeps the previous frame, 0.12 lets the new level in slowly
+            leftPeak = leftPeak * 0.88 + targetYL * 0.12;
+            rightPeak = rightPeak * 0.88 + targetYR * 0.12;
+
+            // Smooth out the yellow peak hold lines fall speed
+            if (leftPeak <= leftPeakHold) { 
+                leftPeakHold = leftPeak; 
+                peakHoldTimerL = 45; // Longer hold time
+            } else { 
+                if (peakHoldTimerL > 0) peakHoldTimerL--; 
+                else leftPeakHold = leftPeakHold * 0.97 + meterBottom * 0.03; // Slower dropping speed
+            }
+
+            if (rightPeak <= rightPeakHold) { 
+                rightPeakHold = rightPeak; 
+                peakHoldTimerR = 45; 
+            } else { 
+                if (peakHoldTimerR > 0) peakHoldTimerR--; 
+                else rightPeakHold = rightPeakHold * 0.97 + meterBottom * 0.03; 
+            }
+
+            // DRAW TRACK BACKGROUNDS
+            ctx.fillStyle = '#062024';
+            ctx.fillRect(leftMeterX, zeroDbY, meterWidth, meterBottom - zeroDbY);
+            ctx.fillRect(rightMeterX, zeroDbY, meterWidth, meterBottom - zeroDbY);
+
+            ctx.fillStyle = '#1c0404';
+            ctx.fillRect(leftMeterX, meterTop, meterWidth, zeroDbY - meterTop);
+            ctx.fillRect(rightMeterX, meterTop, meterWidth, zeroDbY - meterTop);
+
+            // DRAW ACTIVE VALUE BARS
+            if (leftPeak < meterBottom) {
+                ctx.fillStyle = '#00f0ff';
+                ctx.fillRect(leftMeterX, Math.max(leftPeak, zeroDbY), meterWidth, meterBottom - Math.max(leftPeak, zeroDbY));
+            }
+            if (rightPeak < meterBottom) {
+                ctx.fillStyle = '#00f0ff';
+                ctx.fillRect(rightMeterX, Math.max(rightPeak, zeroDbY), meterWidth, meterBottom - Math.max(rightPeak, zeroDbY));
+            }
+
+            if (leftPeak < zeroDbY) {
+                ctx.fillStyle = '#9e2424';
+                ctx.fillRect(leftMeterX, Math.max(leftPeak, meterTop), meterWidth, zeroDbY - Math.max(leftPeak, meterTop));
+            }
+            if (rightPeak < zeroDbY) {
+                ctx.fillStyle = '#9e2424';
+                ctx.fillRect(rightMeterX, Math.max(rightPeak, meterTop), meterWidth, zeroDbY - Math.max(rightPeak, meterTop));
+            }
+
+            // DRAW PEAK HOLD LINES
+            ctx.fillStyle = '#e8d44d';
+            if (leftPeakHold < meterBottom - 2) ctx.fillRect(leftMeterX, leftPeakHold, meterWidth, 2);
+            if (rightPeakHold < meterBottom - 2) ctx.fillRect(rightMeterX, rightPeakHold, meterWidth, 2);
+
+            // DRAW SCALE
+            const dbTicks = [12, 8, 4, 0, -4, -8, -12];
+            ctx.font = '12px sans-serif';
+            ctx.textAlign = 'right';
+            ctx.textBaseline = 'middle';
+
+            dbTicks.forEach(tick => {
+                const tickY = amplitudeToY(tick, minDb, maxDb, meterTop, meterBottom);
+                ctx.fillStyle = '#ffffff';
+                ctx.fillText(tick >= 0 ? '+' + tick : tick, startX + scaleWidth - 10, tickY);
+                
+                ctx.strokeStyle = '#ffffff';
+                ctx.lineWidth = 1.5;
+                ctx.beginPath();
+                ctx.moveTo(startX + scaleWidth - 6, tickY);
+                ctx.lineTo(startX + scaleWidth, tickY);
+                ctx.stroke();
+            });
+
+            ctx.fillStyle = '#888888';
+            ctx.font = '10px sans-serif';
+            ctx.fillText('dB', startX + scaleWidth - 10, meterBottom + 15);
+        }
+    </script>
+</body>
+</html>
